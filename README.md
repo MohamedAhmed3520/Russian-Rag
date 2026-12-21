@@ -1,4 +1,4 @@
-# Russian Learning Agentic RAG
+# Russian Learning  RAG
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Streamlit](https://img.shields.io/badge/UI-Streamlit-red)
@@ -215,7 +215,7 @@ selected provider and deployment context.
 
 ## Author
 
-Portfolio project: Russian Learning Agentic RAG.
+Portfolio project: Russian Learning  RAG.
 
 ## License
 
