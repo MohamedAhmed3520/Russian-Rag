@@ -41,6 +41,26 @@ def test_settings_use_environment_fallback_when_secret_is_absent(monkeypatch):
     assert config.get_settings().openrouter_model == "provider/environment:free"
 
 
+def test_qdrant_settings_are_loaded_and_api_key_is_redacted(monkeypatch):
+    monkeypatch.setattr(
+        config,
+        "st",
+        SimpleNamespace(
+            secrets={
+                "QDRANT_URL": " https://qdrant.example ",
+                "QDRANT_API_KEY": " qdrant-secret ",
+                "QDRANT_COLLECTION_NAME": " study_materials ",
+            }
+        ),
+    )
+
+    settings = config.get_settings()
+
+    assert settings.qdrant_url == "https://qdrant.example"
+    assert settings.qdrant_collection_name == "study_materials"
+    assert "qdrant-secret" not in repr(settings)
+
+
 def test_invalid_toml_setting_reports_setting_name_without_value(monkeypatch):
     monkeypatch.setattr(
         config,

@@ -1,4 +1,5 @@
 from typing import Any
+from uuid import uuid4
 
 from langchain_core.documents import Document
 
@@ -11,13 +12,25 @@ def _same_source(left: Document, right: Document) -> bool:
 
 
 class Retriever:
-    def __init__(self, documents: list[Document], embedding_model: Any, rrf_k: int = 60):
+    def __init__(
+        self,
+        documents: list[Document],
+        embedding_model: Any,
+        rrf_k: int = 60,
+        corpus_id: str | None = None,
+        collection_name: str | None = None,
+    ):
         self.documents = list(documents)
         self.embedding_model = embedding_model
         self.rrf_k = rrf_k
+        self.corpus_id = corpus_id or str(uuid4())
         self.bm25 = BM25(self.documents)
-        self.vector_db = VectorDB(embedding_model)
-        self.vector_db.add_documents(self.documents)
+        self.vector_db = VectorDB(
+            embedding_model,
+            collection_name=collection_name,
+            corpus_id=self.corpus_id,
+        )
+        self.vector_db.add_documents(self.documents, corpus_id=self.corpus_id)
 
     def _matches_filter(self, document: Document, metadata_filter: dict[str, Any] | None) -> bool:
         if not metadata_filter:
@@ -34,6 +47,8 @@ class Retriever:
         use_bm25: bool = True,
         use_vector_db: bool = True,
     ) -> list[Document]:
+        if top_k <= 0:
+            return []
         candidates: dict[int, float] = {}
         rank_start = 1
 
@@ -44,10 +59,31 @@ class Retriever:
                     candidates[index] = candidates.get(index, 0.0) + 1.0 / (self.rrf_k + rank)
 
         if use_vector_db:
-            for rank, (document, score) in enumerate(self.vector_db.search_with_scores(query, top_k * 4), rank_start):
+            point_indices = {
+                self.vector_db.point_id_for_document(
+                    document,
+                    self.corpus_id,
+                    self.vector_db.model_name,
+                ): index
+                for index, document in enumerate(self.documents)
+            }
+            for rank, (document, score) in enumerate(
+                self.vector_db.search_with_scores(
+                    query,
+                    top_k * 4,
+                    metadata_filter=metadata_filter,
+                    corpus_id=self.corpus_id,
+                ),
+                rank_start,
+            ):
                 if score < similarity_threshold:
                     continue
-                index = next((i for i, item in enumerate(self.documents) if item is document), None)
+                point_id = self.vector_db.point_id_for_document(
+                    document,
+                    self.corpus_id,
+                    self.vector_db.model_name,
+                )
+                index = point_indices.get(point_id)
                 if index is not None:
                     candidates[index] = candidates.get(index, 0.0) + 1.0 / (self.rrf_k + rank)
 
@@ -67,4 +103,4 @@ class Retriever:
     def add_documents(self, documents: list[Document]) -> None:
         self.documents.extend(documents)
         self.bm25 = BM25(self.documents)
-        self.vector_db.add_documents(documents)
+        self.vector_db.add_documents(documents, corpus_id=self.corpus_id)

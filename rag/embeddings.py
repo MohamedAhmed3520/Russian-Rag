@@ -28,3 +28,6 @@ class EmbeddingModel:
 
     def embed_documents(self, documents: list[Any]) -> list[list[float]]:
         return [self._embed(doc.page_content if hasattr(doc, "page_content") else str(doc), "passage") for doc in documents]
+
+    def clear_cache(self) -> None:
+        self._cache.clear()

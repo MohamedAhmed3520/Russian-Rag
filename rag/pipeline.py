@@ -39,11 +39,21 @@ class RAGPipeline:
         self.documents.extend(chunks)
         self.retriever.add_documents(chunks)
 
-    def process_query(self, query: str, top_k: int | None = None, cefr_level: str = "A1") -> dict[str, Any]:
+    def process_query(
+        self,
+        query: str,
+        top_k: int | None = None,
+        cefr_level: str = "A1",
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         cleaned_query = self.text_cleaner.clean_text(query)
         if not cleaned_query:
             raise ValueError("Query must not be empty")
-        relevant_documents = self.retriever.retrieve(cleaned_query, top_k or self.settings.top_k)
+        relevant_documents = self.retriever.retrieve(
+            cleaned_query,
+            top_k if top_k is not None else self.settings.top_k,
+            metadata_filter=metadata_filter,
+        )
         if self.settings.use_reranker:
             relevant_documents = self.reranker.rerank(cleaned_query, relevant_documents)
         citations = self.citation_builder.build_citations(relevant_documents)

@@ -5,7 +5,9 @@ from types import ModuleType
 from langchain_core.documents import Document
 
 
-def test_pipeline_preserves_retrieval_citations_and_cefr_prompt(monkeypatch):
+def test_pipeline_preserves_retrieval_citations_and_cefr_prompt(monkeypatch, tmp_path):
+    monkeypatch.setenv("QDRANT_URL", str(tmp_path / "qdrant"))
+
     class FakeCrossEncoder:
         def __init__(self, model_name):
             self.model_name = model_name

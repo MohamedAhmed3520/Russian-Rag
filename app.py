@@ -223,6 +223,8 @@ def _answer_question(question: str, settings: Any) -> None:
         st.rerun()
     except (OpenRouterConfigurationError, OpenRouterRequestError) as exc:
         st.error(str(exc))
+    except RuntimeError as exc:
+        st.error(str(exc))
     except ModuleNotFoundError as exc:
         missing_module = exc.name or "a required module"
         st.error(f"The RAG backend is missing {missing_module}. Install the project requirements and restart.")

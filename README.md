@@ -1,4 +1,4 @@
-# Russian Learning  RAG
+# Russian Learning Agentic RAG
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Streamlit](https://img.shields.io/badge/UI-Streamlit-red)
@@ -14,13 +14,15 @@ fusion, optional cross-encoder reranking, and source citations.
 - Streamlit chat interface for Russian and English questions
 - CEFR level selection from A1 through C2
 - PDF, DOCX, TXT, Markdown, CSV, JSON, HTML, and HTM document loading
+- LangChain format-specific loaders for text, PDF, CSV, HTML, and DOCX
 - Local multilingual embeddings with `intfloat/multilingual-e5-base`
 - Dense retrieval, BM25 retrieval, or RRF hybrid retrieval
+- Persistent Qdrant storage with local embedded and Qdrant Cloud connections
 - Optional local cross-encoder reranking
 - Chunk metadata, source tracking, and citation snippets
 - Free-only OpenRouter model enforcement
-- Dependency-free baseline evaluation proxies for retrieval coverage and
-  answer-groundedness
+- Labeled embedding and Qdrant retrieval benchmarks
+- Optional DeepEval RAG metrics and separate model-based judge reports
 
 ## Architecture
 
@@ -30,7 +32,7 @@ flowchart LR
     L --> S[Recursive chunk splitter]
     S --> E[Multilingual embedding model]
     S --> B[BM25 index]
-    E --> V[In-memory vector index]
+    E --> V[Persistent Qdrant collection]
     B --> H[Reciprocal rank fusion]
     V --> H
     H --> R[Optional cross-encoder reranker]
@@ -47,7 +49,7 @@ Russian_RAG/
 ├── config.py               # Environment-backed settings
 ├── rag/
 │   ├── pipeline.py         # End-to-end RAG orchestration
-│   ├── loader.py           # File loading
+│   ├── loader.py           # LangChain document loaders and source metadata
 │   ├── splitter.py         # Text chunking
 │   ├── embeddings.py       # Hugging Face sentence embeddings
 │   ├── bm25.py             # Lexical retrieval
@@ -57,11 +59,19 @@ Russian_RAG/
 │   ├── prompts.py          # CEFR tutor prompts
 │   └── citation.py         # Source citation construction
 ├── vectordb/
-│   └── vectordb.py         # NumPy vector index
+│   └── vectordb.py         # Qdrant collections, upserts, and filtered search
 ├── evaluation/
-│   └── deep_eval.py        # Dependency-free evaluation proxies
+│   ├── dataset.py          # Validated labeled evaluation dataset
+│   ├── embedding.py        # Labeled embedding quality and cost metrics
+│   ├── retrieval.py        # Recall/precision/MRR/NDCG on actual retrievals
+│   ├── deepeval_rag.py     # Official DeepEval RAG metrics and OpenRouter judge
+│   ├── model_reasoning.py  # Separate LLM-as-a-Judge analysis
+│   ├── deep_eval.py        # Evaluation facade and legacy lexical proxies
+│   └── run.py              # Comparative benchmark CLI
 ├── test/
-│   └── test_pipeline.py    # Focused unit tests
+│   ├── test_pipeline.py
+│   ├── test_qdrant_vector_db.py
+│   └── test_evaluation.py
 ├── .env.example
 ├── requirements.txt
 └── README.md
@@ -70,7 +80,8 @@ Russian_RAG/
 ## Requirements
 
 - Python 3.10 or newer
-- Network access for the OpenRouter API and Hugging Face model downloads
+- Local storage for embedded Qdrant, or a reachable Qdrant server/cloud
+- Network access for model downloads and optional OpenRouter judge/generation
 - An OpenRouter API key
 
 The first embedding or reranker run downloads model files. Model artifacts are
@@ -93,14 +104,21 @@ Alternatively, use an existing virtual environment:
 python -m pip install -r requirements.txt
 ```
 
+For local development, create the environment file and add the required
+OpenRouter credential:
+
+```powershell
+Copy-Item .env.example .env
+```
+
 ## Configuration
 
 Streamlit TOML Secrets are the primary configuration source. For local
 development, put the existing flat configuration keys in
 `.streamlit/secrets.toml`. On Streamlit Community Cloud, add the same keys in
 the app's **Settings → Secrets**. TOML values take precedence over process
-environment variables. A local `.env` remains an optional compatibility
-fallback; it is not required.
+environment variables. Alternatively, copy `.env.example` to `.env` for local
+development.
 
 The `.streamlit/secrets.toml` file is ignored by Git. Never commit API
 credentials. Supported keys include:
@@ -111,6 +129,9 @@ credentials. Supported keys include:
 | `OPENROUTER_MODEL` | `google/gemma-3-27b-it:free` | Primary free model |
 | `OPENROUTER_FALLBACK_MODEL` | `qwen/qwen3-4b:free` | Free fallback model |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter API endpoint |
+| `QDRANT_URL` | `data\qdrant` | Local persistent Qdrant directory, or HTTP(S) URL for server/cloud |
+| `QDRANT_API_KEY` | empty | Qdrant Cloud/server API key |
+| `QDRANT_COLLECTION_NAME` | `russian_rag` | Qdrant collection (must match embedding dimension) |
 | `OPENROUTER_HTTP_REFERER` | empty | Optional OpenRouter attribution header |
 | `OPENROUTER_APP_TITLE` | `Russian Learning RAG` | Optional app title header |
 | `EMBEDDING_MODEL` | `intfloat/multilingual-e5-base` | Hugging Face embedding model |
@@ -124,10 +145,32 @@ credentials. Supported keys include:
 | `USE_BM25` | `true` | Enable BM25 within hybrid retrieval |
 | `USE_VECTOR_DB` | `true` | Enable dense retrieval |
 | `USE_RERANKER` | `true` | Enable cross-encoder reranking |
-| `INDEX_DIR` | `data/index` | Reserved index location |
+| `INDEX_DIR` | `data/index` | Legacy setting; vector data is stored by Qdrant |
 
 Configured chat models must end with `:free`. The client does not silently
 fall back to a paid model.
+
+When `QDRANT_URL` is a filesystem path (the default), the official Qdrant client
+uses its persistent local mode. For Qdrant Cloud or a server, set
+`QDRANT_URL` to its `https://` endpoint and provide `QDRANT_API_KEY` as needed.
+The app creates a missing collection using the active model's embedding
+dimension and cosine distance. Existing collections are kept; a dimension or
+distance mismatch raises an actionable error instead of deleting/recreating
+data. Streamlit sessions use distinct corpus IDs, so one session's uploaded
+documents are not returned to another session. Points are persistent and are
+not automatically deleted when a Streamlit session ends; configure storage
+retention appropriate to your deployment.
+
+To run a local Qdrant server instead of embedded local mode:
+
+```powershell
+docker run -p 6333:6333 -p 6334:6334 -v "${PWD}\qdrant_data:/qdrant/storage" qdrant/qdrant
+$env:QDRANT_URL = "http://localhost:6333"
+$env:QDRANT_COLLECTION_NAME = "russian_rag"
+```
+
+For Qdrant Cloud, set `QDRANT_URL` to the cluster HTTPS URL and set
+`QDRANT_API_KEY` in `.env` or Streamlit secrets.
 
 ## Run the application
 
@@ -164,27 +207,122 @@ network connection may be required for the initial model download.
 
 ## Evaluation
 
-Run the test suite:
+The benchmark expects a JSON dataset with document-level relevance labels:
 
-```powershell
-python -m pytest -q
+```json
+{
+  "relevance_field": "document_id",
+  "documents": [
+    {
+      "id": "lesson-nouns",
+      "text": "Russian nouns change form according to grammatical case.",
+      "metadata": {"source": "grammar.txt"}
+    }
+  ],
+  "queries": [
+    {
+      "query": "Why do Russian nouns change form?",
+      "relevant_ids": ["lesson-nouns"],
+      "expected_output": "Russian noun endings change to mark grammatical case."
+    }
+  ]
+}
 ```
 
-`DeepEval` is a lightweight, dependency-free baseline that reports:
+Use the same dataset when comparing embedding models, retrieval strategies,
+chunk sizes/overlaps, or Top-K values. The workflow stores each model's vectors
+in a separate, dimension-compatible Qdrant evaluation collection and evaluates
+the results returned by Qdrant:
 
-- `retrieval_query_coverage`: fraction of longer query terms present in retrieved evidence
-- `answer_groundedness_proxy`: fraction of longer answer terms present in evidence
+```powershell
+python -m evaluation.run `
+  --dataset evaluation\my_dataset.json `
+  --models intfloat/multilingual-e5-base sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 `
+  --k 1 3 5 10 20 `
+  --strategies dense hybrid `
+  --chunking 700:100 900:150 `
+  --output reports\evaluation.json
+```
 
-These are lexical proxies, not semantic retrieval or human-answer quality
-metrics. No benchmark dataset or externally measured performance results are
-included in this repository.
+Optional official DeepEval RAG metrics use the configured OpenRouter model as a
+custom DeepEval judge and require `expected_output` for every query:
+
+```powershell
+python -m evaluation.run --dataset evaluation\my_dataset.json --deepeval --output reports\deepeval.json
+```
+
+The benchmark reports:
+
+- **Embedding evaluation:** dimension, estimated float32 vector bytes, embedding
+  latency/throughput, labeled relevant-vs-irrelevant cosine diagnostics, and
+  embedding-ranking MRR. Similarity alone is not treated as proof of quality.
+- **Retrieval evaluation:** Recall@K, Precision@K, MRR@K, Hit Rate@K, NDCG@K,
+  relevant-document coverage, latency, and queries with no relevant result.
+  Metrics use the actual Qdrant-backed retriever.
+- **DeepEval library:** Contextual Relevancy, Contextual Precision, and
+  Contextual Recall, with the judge's score and reasoning for each query.
+- **Model-based reasoning:** optional `--judge` scoring of retrieved context
+  relevance, answerability, irrelevant chunks, and redundancy. This is
+  LLM-as-a-Judge evaluation, **not Minimum Bayes Risk (MBR)**.
+- **Comparison/recommendation:** the highest measured NDCG@max-K configuration,
+  with MRR and retrieval latency as tie-breakers. Recommendations apply only
+  to the supplied labeled benchmark.
+
+The result JSON includes the metric structure below; score values must come
+from running the benchmark, so this repository does not claim results for an
+unprovided knowledge base:
+
+```json
+{
+  "embedding_results": [
+    {
+      "embedding_dimension": "<measured>",
+      "raw_vector_storage_bytes": "<measured>",
+      "labeled_semantic_similarity": {
+        "mean_reciprocal_rank": "<measured>",
+        "relevance_margin": "<measured>"
+      }
+    }
+  ],
+  "retrieval_results": [
+    {
+      "metrics": {
+        "5": {
+          "recall@5": "<measured>",
+          "precision@5": "<measured>",
+          "mrr@5": "<measured>",
+          "hit_rate@5": "<measured>",
+          "ndcg@5": "<measured>",
+          "relevant_document_coverage@5": "<measured>"
+        }
+      }
+    }
+  ],
+  "deepeval_results": [
+    {
+      "library": "deepeval",
+      "mean_scores": {
+        "contextual_relevancy": "<measured>",
+        "contextual_precision": "<measured>",
+        "contextual_recall": "<measured>"
+      }
+    }
+  ]
+}
+```
+
+Run the test suite with `python -m pytest -q`.
 
 ## Data and privacy
 
-- Uploaded files are processed into an in-memory index for the Streamlit session.
+- Uploaded files are persisted in Qdrant and scoped to their Streamlit session.
 - The application does not ship a dataset or a private document corpus.
+- Uploaded chunks persist in the configured Qdrant storage and require a
+  retention/deletion policy appropriate to the deployment.
 - User text is sent to the configured OpenRouter model for answer generation.
-- API credentials are read only from the local `.env` file or environment.
+- When `--deepeval` or `--judge` is enabled, evaluation queries and retrieved
+  chunks are also sent to the configured OpenRouter judge.
+- API credentials are read from Streamlit secrets, `.env`, or environment.
 - `.env`, model caches, vector indexes, and generated Python caches are ignored
   by Git.
 
@@ -193,29 +331,31 @@ selected provider and deployment context.
 
 ## Limitations
 
-- Retrieval state is in memory unless an application-specific index workflow is
-  implemented.
+- Qdrant persistence stores vectors and chunk payloads, while Streamlit session
+  scopes intentionally prevent cross-session retrieval. Reusing a corpus ID is
+  required for an application-specific persistent corpus across restarts.
 - The default reranker requires downloading model weights and may require
   additional memory.
 - Free OpenRouter models may be unavailable or rate-limited.
 - DuckDuckGo support exists as a standalone search helper and is not currently
   inserted into the RAG answer workflow.
-- Baseline evaluation does not measure factual correctness or Russian-language
-  fluency semantically.
+- No project-specific relevance dataset is included, so evaluation metrics
+  must not be interpreted as measured knowledge-base performance until one is
+  supplied.
 - Conversation memory is not implemented; each question is handled independently.
 
 ## Future improvements
 
-- Persist and version the vector index
+- Add retention and deletion controls for persistent user-uploaded vectors
 - Add source filtering and duplicate-document controls to the UI
 - Integrate web evidence through an explicit consent and citation flow
-- Add retrieval and answer benchmarks with a documented dataset
+- Add a project-specific relevance dataset and periodically rerun benchmarks
 - Add multilingual semantic evaluation
 - Add deployment configuration for a managed hosting environment
 
 ## Author
 
-Portfolio project: Russian Learning  RAG.
+Portfolio project: Russian Learning Agentic RAG.
 
 ## License
 

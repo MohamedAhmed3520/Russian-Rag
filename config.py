@@ -29,7 +29,11 @@ def _string(name: str, default: str) -> str:
     value = _get(name, default)
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a string")
-    return value.strip() if name == "OPENROUTER_API_KEY" else value
+    return (
+        value.strip()
+        if name in {"OPENROUTER_API_KEY", "QDRANT_API_KEY", "QDRANT_URL", "QDRANT_COLLECTION_NAME"}
+        else value
+    )
 
 
 def _int(name: str, default: int) -> int:
@@ -60,12 +64,15 @@ def _bool(name: str, default: bool) -> bool:
 @dataclass(frozen=True)
 class Settings:
     openrouter_api_key: str = field(default="", repr=False)
+    qdrant_api_key: str = field(default="", repr=False)
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_model: str = "google/gemma-3-27b-it:free"
     openrouter_fallback_model: str = "qwen/qwen3-4b:free"
     openrouter_http_referer: str = ""
     openrouter_app_title: str = "Russian Learning RAG"
     embedding_model: str = "intfloat/multilingual-e5-base"
+    qdrant_url: str = "data/qdrant"
+    qdrant_collection_name: str = "russian_rag"
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
     chunk_size: int = 900
     chunk_overlap: int = 150
@@ -90,12 +97,15 @@ class Settings:
 def get_settings() -> Settings:
     return Settings(
         openrouter_api_key=_string("OPENROUTER_API_KEY", ""),
+        qdrant_api_key=_string("QDRANT_API_KEY", ""),
         openrouter_base_url=_string("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
         openrouter_model=_string("OPENROUTER_MODEL", "google/gemma-3-27b-it:free"),
         openrouter_fallback_model=_string("OPENROUTER_FALLBACK_MODEL", "qwen/qwen3-4b:free"),
         openrouter_http_referer=_string("OPENROUTER_HTTP_REFERER", ""),
         openrouter_app_title=_string("OPENROUTER_APP_TITLE", "Russian Learning RAG"),
         embedding_model=_string("EMBEDDING_MODEL", "intfloat/multilingual-e5-base"),
+        qdrant_url=_string("QDRANT_URL", "data/qdrant"),
+        qdrant_collection_name=_string("QDRANT_COLLECTION_NAME", "russian_rag"),
         reranker_model=_string("RERANKER_MODEL", "BAAI/bge-reranker-v2-m3"),
         chunk_size=_int("CHUNK_SIZE", 900),
         chunk_overlap=_int("CHUNK_OVERLAP", 150),
