@@ -4,6 +4,7 @@ import hashlib
 import html
 import os
 import tempfile
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +13,15 @@ import streamlit as st
 from config import get_settings
 from rag.generator import OpenRouterConfigurationError, OpenRouterRequestError
 from rag.loader import Loader
+from services.rag_service import RAGService
+from services.student_memory import StudentMemory
+from services.execution_selector import (
+    AVAILABLE_ENGINES,
+    CREWAI_ENGINE,
+    LANGGRAPH_ENGINE,
+    execute_selected_engine,
+)
+from services.whisper_service import WhisperFineService, WhisperValidationError
 
 if TYPE_CHECKING:
     from rag.pipeline import RAGPipeline
@@ -38,11 +48,20 @@ def _init_state() -> None:
     defaults = {
         "chat_history": [],
         "rag_pipeline": None,
+        "langgraph_service": None,
+        "crewai_service": None,
+        "student_memory": None,
+        "student_id": str(uuid.uuid4()),
         "pending_documents": [],
         "uploaded_digests": set(),
         "uploaded_names": [],
         "cefr_level": "A1",
         "top_k": 5,
+        "execution_engine": "LangGraph Workflows",
+        "pending_audio_text": None,
+        "audio_transcript": None,
+        "whisper_file_name": None,
+        "assessment_profile": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -53,7 +72,12 @@ def _escape(value: Any) -> str:
     return html.escape(str(value if value is not None else ""), quote=True)
 
 
-def _render_message(role: str, content: str) -> None:
+def _render_message(
+    role: str,
+    content: str,
+    agents: list[str] | None = None,
+    engine: str | None = None,
+) -> None:
     is_user = role == "user"
     label = "YOU" if is_user else "AI"
     row_class = "message-row user-row" if is_user else "message-row assistant-row"
@@ -68,6 +92,11 @@ def _render_message(role: str, content: str) -> None:
         """,
         unsafe_allow_html=True,
     )
+    if engine:
+        caption = engine
+        if agents:
+            caption += " · " + " → ".join(agents)
+        st.caption(caption)
 
 
 def _render_sources(citations: list[dict[str, Any]], sources: list[dict[str, Any]]) -> None:
@@ -163,6 +192,57 @@ def _get_pipeline() -> RAGPipeline:
     return pipeline
 
 
+@st.cache_resource(show_spinner=False)
+def _get_whisper_service(
+    base_model: str,
+    adapter: str,
+    device: str,
+    max_upload_mb: int,
+) -> WhisperFineService:
+    return WhisperFineService(
+        base_model=base_model,
+        adapter=adapter,
+        device=device,
+        max_upload_mb=max_upload_mb,
+    )
+
+
+def _get_langgraph_service() -> Any:
+    service = st.session_state.langgraph_service
+    if service is None:
+        from services.langgraph_service import LangGraphService
+
+        service = LangGraphService(
+            RAGService(_get_pipeline()),
+            top_k=st.session_state.top_k,
+        )
+        st.session_state.langgraph_service = service
+    return service
+
+
+def _get_crewai_service() -> Any:
+    service = st.session_state.crewai_service
+    if service is None:
+        from services.crewai_service import CrewAIService
+
+        service = CrewAIService(
+            RAGService(_get_pipeline()),
+            student_memory=_get_student_memory(),
+            student_id=st.session_state.student_id,
+            top_k=st.session_state.top_k,
+        )
+        st.session_state.crewai_service = service
+    return service
+
+
+def _get_student_memory() -> StudentMemory:
+    memory = st.session_state.student_memory
+    if memory is None:
+        memory = StudentMemory()
+        st.session_state.student_memory = memory
+    return memory
+
+
 def _load_uploaded_file(upload: Any) -> list[Any]:
     suffix = Path(upload.name).suffix.lower()
     temp_path = None
@@ -196,7 +276,8 @@ def _answer_question(question: str, settings: Any) -> None:
     st.session_state.chat_history.append({"role": "user", "content": question})
     _render_message("user", question)
 
-    if not settings.openrouter_api_key.strip():
+    engine = st.session_state.execution_engine
+    if engine == LANGGRAPH_ENGINE and not settings.openrouter_api_key.strip():
         st.error(
             "OpenRouter is not configured. Add OPENROUTER_API_KEY to "
             ".streamlit/secrets.toml or Streamlit Community Cloud secrets, then reload the app."
@@ -204,22 +285,52 @@ def _answer_question(question: str, settings: Any) -> None:
         return
 
     try:
-        with st.spinner("Finding useful examples and preparing your explanation…"):
-            pipeline = _get_pipeline()
-            result = pipeline.process_query(
-                question,
-                top_k=st.session_state.top_k,
+        engine_name = engine
+        with st.status(f"{engine}: routing your request…", expanded=False) as status:
+            result = execute_selected_engine(
+                engine=engine,
+                user_input=question,
                 cefr_level=st.session_state.cefr_level,
+                top_k=st.session_state.top_k,
+                conversation_history=st.session_state.chat_history[:-1][-12:],
+                langgraph_service_factory=_get_langgraph_service,
+                crewai_service_factory=_get_crewai_service,
             )
-        message = _serialize_result(result)
+            status.update(
+                label=f"{engine}: execution complete",
+                state="complete",
+            )
+        route = list(result.get("route", []))
+        agent_labels = {
+            "grammar": "Grammar",
+            "vocabulary": "Vocabulary",
+            "conversation": "Conversation",
+            "assessment": "Assessment",
+        }
+        agent_names = [agent_labels.get(name, name) for name in route]
+        message = {
+            "answer": str(result.get("final_answer", "")),
+            "sources": result.get("sources", []),
+            "citations": [],
+        }
         st.session_state.chat_history.append(
             {
                 "role": "assistant",
                 "content": message["answer"],
                 "sources": message["sources"],
                 "citations": message["citations"],
+                "agents": agent_names,
+                "engine": engine_name,
             }
         )
+        memory = _get_student_memory()
+        profile = memory.record_interaction(
+            st.session_state.student_id,
+            route,
+            question,
+            message["answer"],
+        )
+        st.session_state.assessment_profile = profile
         st.rerun()
     except (OpenRouterConfigurationError, OpenRouterRequestError) as exc:
         st.error(str(exc))
@@ -761,6 +872,12 @@ with st.sidebar:
     )
 
     st.selectbox("Your level", CEFR_LEVELS, key="cefr_level")
+    st.selectbox(
+        "Execution engine",
+        list(AVAILABLE_ENGINES),
+        key="execution_engine",
+        help="Choose which independent execution engine handles your next request.",
+    )
     st.slider("Sources to retrieve", min_value=1, max_value=10, key="top_k")
 
     st.markdown('<div class="sidebar-heading">Knowledge library</div>', unsafe_allow_html=True)
@@ -812,9 +929,53 @@ with st.sidebar:
             unsafe_allow_html=True,
         )
 
+    st.markdown('<div class="sidebar-heading">Russian audio</div>', unsafe_allow_html=True)
+    audio_upload = st.file_uploader(
+        "Transcribe Russian speech",
+        type=["wav", "mp3", "m4a", "flac", "ogg", "webm"],
+        key="lingo_audio_upload",
+        help="Uses Whisper-Fine with openai/whisper-large-v3.",
+    )
+    if audio_upload is not None:
+        if st.session_state.whisper_file_name != audio_upload.name:
+            try:
+                whisper = _get_whisper_service(
+                    settings.whisper_model,
+                    settings.whisper_adapter,
+                    settings.whisper_device,
+                    settings.whisper_max_upload_mb,
+                )
+                with st.spinner("Transcribing Russian audio…"):
+                    transcript = whisper.transcribe(
+                        audio_upload.name,
+                        audio_upload.getvalue(),
+                    )
+                st.session_state.whisper_file_name = audio_upload.name
+                st.session_state.audio_transcript = transcript
+            except WhisperValidationError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                st.error(f"Audio transcription failed: {type(exc).__name__}")
+
+    if st.session_state.audio_transcript:
+        st.text_area(
+            "Transcription preview",
+            value=st.session_state.audio_transcript,
+            key="audio_transcription_preview",
+            height=100,
+        )
+        if st.button("Send transcription to Lingo", use_container_width=True):
+            st.session_state.pending_audio_text = st.session_state.audio_transcript
+            st.rerun()
+
     st.markdown('<div class="sidebar-heading">Assistant status</div>', unsafe_allow_html=True)
-    key_ready = bool(settings.openrouter_api_key)
-    model_name = _escape(settings.openrouter_model)
+    selected_engine = st.session_state.execution_engine
+    if selected_engine == CREWAI_ENGINE:
+        key_ready = bool(settings.crewai_api_key or settings.openrouter_api_key)
+        model_name = _escape(settings.crewai_llm_model or settings.openrouter_model)
+    else:
+        key_ready = bool(settings.openrouter_api_key)
+        model_name = _escape(settings.openrouter_model)
     st.markdown(
         f"""
         <div class="sidebar-card">
@@ -895,12 +1056,22 @@ if not st.session_state.chat_history:
                 suggested_question = suggestion
 
 for entry in st.session_state.chat_history:
-    _render_message(entry["role"], entry["content"])
+    _render_message(
+        entry["role"],
+        entry["content"],
+        entry.get("agents") if entry["role"] == "assistant" else None,
+        entry.get("engine") if entry["role"] == "assistant" else None,
+    )
     if entry["role"] == "assistant":
         _render_sources(entry.get("citations", []), entry.get("sources", []))
 
 if suggested_question:
     _answer_question(suggested_question, settings)
+
+if st.session_state.pending_audio_text:
+    audio_text = st.session_state.pending_audio_text
+    st.session_state.pending_audio_text = None
+    _answer_question(audio_text, settings)
 
 question = st.chat_input("Ask in English or Russian…")
 if question:
